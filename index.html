@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🍄 Super Plataforma</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<h1>🍄 SUPER PLATAFORMA</h1>
+
+<!-- HUD: pontuação, vidas e fase atual -->
+<div id="hud">
+  <div>PONTOS: <span id="scoreDisplay">0</span></div>
+  <div id="life-bar">VIDAS: <span id="livesDisplay">❤️❤️❤️</span></div>
+  <div>FASE: <span id="levelDisplay">1</span></div>
+</div>
+
+<!--
+  CANVAS: toda a lógica de renderização do jogo acontece aqui.
+  Largura 800 x Altura 450 — proporção 16:9.
+-->
+<canvas id="gameCanvas" width="800" height="450"></canvas>
+
+<div id="controls">
+  ← → MOVER &nbsp;|&nbsp; ↑ / ESPAÇO PULAR &nbsp;|&nbsp; P PAUSAR &nbsp;|&nbsp; R REINICIAR
+</div>
+
+<!-- Overlay multiuso (menu, pausa, vitória, game over) -->
+<div id="overlay">
+  <h2 id="overlayTitle">SUPER PLATAFORMA</h2>
+  <p  id="overlayMsg">Colete todas as moedas, evite os inimigos e chegue à bandeira!</p>
+  <button id="overlayBtn" onclick="startGame()">▶ JOGAR</button>
+</div>
+
+<script>
+/* ================================================================
+   SUPER PLATAFORMA — Engine completo em JavaScript puro
+   Estrutura de módulos (tudo dentro de uma IIFE para evitar
+   poluição do escopo global):
+     1. Constantes e configuração
+     2. Estado do jogo
+     3. Gerador de fases
+     4. Física e colisão
+     5. Classes: Player, Platform, Enemy, Coin, Flag
+     6. Loop de jogo (requestAnimationFrame)
+     7. Renderização
+     8. Input (teclado)
+     9. HUD e overlays
+    10. Inicialização
+================================================================ */
+
+// ─── 1. CANVAS E CONTEXTO ────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+const W = canvas.width;   // 800
+const H = canvas.height;  // 450
+
+// ─── 2. CONSTANTES DE FÍSICA ─────────────────────────────────────
+const GRAVITY    = 0.55;   // aceleração para baixo por frame
+const JUMP_FORCE = -12;    // impulso vertical no salto
+const MOVE_SPEED = 4;      // velocidade horizontal do player
+const FRICTION   = 0.85;   // reduz velocidade horizontal no chão
+const MAX_FALL   = 16;     // velocidade máxima de queda
+
+// ─── 3. PALETA DE CORES ──────────────────────────────────────────
+const COLORS = {
+  sky:        '#1a1a3e',
+  skyGrad:    '#0a0a1a',
+  ground:     '#5c3d1e',
+  groundTop:  '#2ecc40',
+  brick:      '#c0392b',
+  brickDark:  '#922b21',
+  player:     '#e74c3c',
+  playerHat:  '#2c3e50',
+  coin:       '#f1c40f',
+  coinGlow:   '#f39c12',
+  enemy:      '#8e44ad',
+  enemyEye:   '#ffffff',
+  flag:       '#27ae60',
+  flagPole:   '#bdc3c7',
+  star:       '#ffe44d',
+};
+
+// ─── 4. ESTADO GLOBAL DO JOGO ────────────────────────────────────
+let state = {};   // inicializado em resetGame()
+let keys  = {};   // teclas pressionadas
+let raf   = null; // handle do requestAnimationFrame
+
+// ─── 5. GERADOR DE FASES ─────────────────────────────────────────
+/*
+  Cada fase é um objeto com:
+    - platforms : lista de { x, y, w, h, type }
+    - enemies   : posições iniciais dos inimigos
+    - coins     : posições das moedas
+    - flagX     : posição X da bandeira (fim da fase)
+    - bgColor   : cor de fundo gradiente
+    - length    : comprimento total do mundo (câmera scroll)
+*/
+function buildLevel(n) {
+  // Chão base que atravessa todo o nível
+  const ground = { x: 0, y: H - 40, w: 4000, h: 40, type: 'ground' };
+
+  const platforms = [ground];
+  const enemies   = [];
+  const coins     = [];
+
+  const flagX = 300 + n * 700; // bandeira fica mais longe a cada fase
+
+  // Geração procedural baseada no número da fase
+  const seed = n * 37;
+  function rng(i) { return ((seed + i * 7919) % 100) / 100; }
+
+  const count = 8 + n * 3; // mais plataformas em fases avançadas
+  for (let i = 0; i < count; i++) {
+    const x = 180 + i * (flagX / count) + rng(i) * 60;
+    const y = H - 100 - rng(i + 1) * 160;
+    const w = 80 + rng(i + 2) * 80;
+    platforms.push({ x, y, w, h: 18, type: i % 4 === 0 ? 'brick' : 'platform' });
+
+    // Moeda acima de cada plataforma
+    coins.push({ x: x + w / 2, y: y - 30, collected: false });
+
+    // Inimigo em algumas plataformas
+    if (i % 3 === 1) {
+      enemies.push({ x: x + 10, y: y - 32, dir: 1, speed: 1 + n * 0.3,
+                     px: x, pw: w }); // px/pw = limites de patrulha
+    }
+  }
+
+  // Moedas extras no chão
+  for (let i = 0; i < 6 + n * 2; i++) {
+    coins.push({ x: 80 + i * 60, y: H - 75, collected: false });
+  }
+
+  return { platforms, enemies, coins, flagX,
+           length: flagX + 200,
+           bgColors: ['#1a1a3e', '#0a0a1a'] };
+}
+
+// ─── 6. RESET / INIT DO JOGO ─────────────────────────────────────
+function resetGame(level = 1) {
+  const lv = buildLevel(level);
+  state = {
+    phase:   'playing',  // 'playing' | 'paused' | 'dead' | 'win' | 'menu'
+    level,
+    score:   state.score || 0,
+    lives:   state.lives  !== undefined ? state.lives : 3,
+    cam:     { x: 0 },   // câmera (scroll horizontal)
+    ...lv,
+
+    // ── Player ──────────────────────────────────────────────────
+    player: {
+      x: 60, y: H - 100,
+      w: 28, h: 38,
+      vx: 0, vy: 0,
+      onGround: false,
+      jumping: false,
+      invincible: 0,   // frames de invencibilidade após levar dano
+      dir: 1,          // 1 = direita, -1 = esquerda
+      animFrame: 0,    // frame de animação de corrida
+      animTimer: 0,
+    },
+
+    particles: [],   // efeitos visuais de partículas
+    flagReached: false,
+  };
+  updateHUD();
+}
+
+// ─── 7. INPUT ────────────────────────────────────────────────────
+document.addEventListener('keydown', e => {
+  keys[e.code] = true;
+
+  if (e.code === 'KeyP' && state.phase === 'playing') {
+    state.phase = 'paused';
+    showOverlay('PAUSADO', 'Pressione P para continuar', 'CONTINUAR', resumeGame);
+  } else if (e.code === 'KeyP' && state.phase === 'paused') {
+    resumeGame();
+  }
+
+  if (e.code === 'KeyR') { restartFull(); }
+
+  // Previne scroll da página com as setas
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code))
+    e.preventDefault();
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// ─── 8. FÍSICA DO PLAYER ─────────────────────────────────────────
+function updatePlayer() {
+  const p = state.player;
+  if (p.invincible > 0) p.invincible--;
+
+  // Movimento horizontal
+  if (keys['ArrowLeft']  || keys['KeyA']) { p.vx -= 0.9; p.dir = -1; }
+  if (keys['ArrowRight'] || keys['KeyD']) { p.vx += 0.9; p.dir =  1; }
+
+  // Fricção no chão
+  if (p.onGround) p.vx *= FRICTION;
+  p.vx = Math.max(-MOVE_SPEED, Math.min(MOVE_SPEED, p.vx));
+
+  // Pulo
+  const wantJump = keys['ArrowUp'] || keys['Space'] || keys['KeyW'];
+  if (wantJump && p.onGround && !p.jumping) {
+    p.vy = JUMP_FORCE;
+    p.onGround = false;
+    p.jumping  = true;
+    spawnParticles(p.x + p.w/2, p.y + p.h, '#aaa', 5);
+  }
+  if (!wantJump) p.jumping = false;
+
+  // Gravidade
+  p.vy = Math.min(p.vy + GRAVITY, MAX_FALL);
+
+  // Aplica velocidade
+  p.x += p.vx;
+  p.y += p.vy;
+
+  // Colisão com plataformas
+  p.onGround = false;
+  for (const pl of state.platforms) {
+    resolveCollision(p, pl);
+  }
+
+  // Câmera segue o player (com margem lateral)
+  const margin = W * 0.35;
+  if (p.x - state.cam.x > margin)     state.cam.x = p.x - margin;
+  if (p.x - state.cam.x < margin * 0.4) state.cam.x = p.x - margin * 0.4;
+  state.cam.x = Math.max(0, Math.min(state.cam.x, state.length - W));
+
+  // Player caiu no vazio
+  if (p.y > H + 60) loseLife();
+
+  // Animação de corrida
+  if (p.onGround && Math.abs(p.vx) > 0.5) {
+    p.animTimer++;
+    if (p.animTimer > 8) { p.animFrame = (p.animFrame + 1) % 3; p.animTimer = 0; }
+  } else if (p.onGround) {
+    p.animFrame = 0;
+  }
+}
+
+// ─── 9. RESOLUÇÃO DE COLISÃO AABB ────────────────────────────────
+/*
+  AABB = Axis-Aligned Bounding Box.
+  Verifica se dois retângulos se sobrepõem e empurra o player
+  para fora, determinando a face de colisão (topo, baixo, lados).
+*/
+function resolveCollision(p, pl) {
+  const ox = overlap(p.x, p.w, pl.x, pl.w);
+  const oy = overlap(p.y, p.h, pl.y, pl.h);
+  if (ox <= 0 || oy <= 0) return; // sem sobreposição
+
+  if (oy < ox) {
+    // Colisão vertical
+    if (p.y + p.h / 2 < pl.y + pl.h / 2) {
+      // player vindo de cima → pousa
+      p.y = pl.y - p.h;
+      p.vy = 0;
+      p.onGround = true;
+    } else {
+      // player vindo de baixo → bate a cabeça
+      p.y = pl.y + pl.h;
+      p.vy = 1;
+    }
+  } else {
+    // Colisão lateral → para o player
+    p.x += p.x + p.w / 2 < pl.x + pl.w / 2 ? -ox : ox;
+    p.vx = 0;
+  }
+}
+
+function overlap(a, aw, b, bw) {
+  return Math.min(a + aw, b + bw) - Math.max(a, b);
+}
+
+// ─── 10. INIMIGOS ────────────────────────────────────────────────
+function updateEnemies() {
+  const p = state.player;
+  for (const e of state.enemies) {
+    // Patrulha sobre a plataforma
+    e.x += e.dir * e.speed;
+    if (e.x <= e.px || e.x + 28 >= e.px + e.pw) e.dir *= -1;
+
+    if (p.invincible > 0) continue;
+
+    // Colisão com o player
+    if (rectsOverlap(p, e, 28, 28)) {
+      // Player pula em cima do inimigo → mata o inimigo
+      if (p.vy > 0 && p.y + p.h < e.y + 20) {
+        spawnParticles(e.x + 14, e.y, '#8e44ad', 10);
+        state.enemies.splice(state.enemies.indexOf(e), 1);
+        p.vy = JUMP_FORCE * 0.6; // pequeno salto de recompensa
+        state.score += 100;
+        updateHUD();
+      } else {
+        loseLife();
+      }
+      return;
+    }
+  }
+}
+
+// ─── 11. MOEDAS ──────────────────────────────────────────────────
+function updateCoins() {
+  const p = state.player;
+  for (const c of state.coins) {
+    if (c.collected) continue;
+    if (rectsOverlap(p, c, 16, 16)) {
+      c.collected = true;
+      state.score += 10;
+      spawnParticles(c.x, c.y, COLORS.coin, 8);
+      updateHUD();
+    }
+  }
+}
+
+// ─── 12. BANDEIRA (FIM DE FASE) ──────────────────────────────────
+function updateFlag() {
+  if (state.flagReached) return;
+  const p = state.player;
+  if (p.x + p.w > state.flagX && p.x < state.flagX + 20) {
+    state.flagReached = true;
+    state.score += 500;
+    updateHUD();
+    setTimeout(() => {
+      if (state.level < 3) {
+        state.level++;
+        resetGame(state.level);
+        hideOverlay();
+      } else {
+        state.phase = 'win';
+        showOverlay('🏆 VOCÊ VENCEU!',
+          `Parabéns! Pontuação final: ${state.score}`,
+          'JOGAR DE NOVO', restartFull);
+      }
+    }, 800);
+  }
+}
+
+// ─── 13. PARTÍCULAS ──────────────────────────────────────────────
+/*
+  Sistema simples de partículas para feedback visual.
+  Cada partícula tem posição, velocidade, vida e cor.
+*/
+function spawnParticles(x, y, color, n = 8) {
+  for (let i = 0; i < n; i++) {
+    const angle = (Math.PI * 2 / n) * i + Math.random() * 0.5;
+    const speed = 1.5 + Math.random() * 3;
+    state.particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 2,
+      life: 30 + Math.random() * 20,
+      maxLife: 50,
+      color,
+      size: 3 + Math.random() * 3,
+    });
+  }
+}
+
+function updateParticles() {
+  state.particles = state.particles.filter(pt => {
+    pt.x   += pt.vx;
+    pt.y   += pt.vy;
+    pt.vy  += 0.2;
+    pt.life--;
+    return pt.life > 0;
+  });
+}
+
+// ─── 14. VIDAS / GAME OVER ───────────────────────────────────────
+function loseLife() {
+  if (state.player.invincible > 0) return;
+  state.lives--;
+  updateHUD();
+  spawnParticles(state.player.x + 14, state.player.y, '#e74c3c', 15);
+
+  if (state.lives <= 0) {
+    state.phase = 'dead';
+    showOverlay('GAME OVER',
+      `Sua pontuação: ${state.score}`,
+      'TENTAR NOVAMENTE', restartFull);
+  } else {
+    // Respawn com invencibilidade temporária
+    state.player.x = 60;
+    state.player.y = H - 100;
+    state.player.vx = 0;
+    state.player.vy = 0;
+    state.player.invincible = 120; // 2 segundos @ 60fps
+  }
+}
+
+function restartFull() {
+  state.score = 0;
+  state.lives = 3;
+  resetGame(1);
+  hideOverlay();
+  if (!raf) loop();
+}
+
+function startGame() {
+  restartFull();
+}
+
+function resumeGame() {
+  state.phase = 'playing';
+  hideOverlay();
+}
+
+// ─── 15. LOOP PRINCIPAL ──────────────────────────────────────────
+/*
+  requestAnimationFrame garante sincronismo com o monitor
+  (~60fps). A cada frame:
+    1. Atualiza estado (física, IA, colisões)
+    2. Renderiza tudo no canvas
+*/
+function loop() {
+  if (state.phase === 'playing') {
+    updatePlayer();
+    updateEnemies();
+    updateCoins();
+    updateFlag();
+    updateParticles();
+  }
+  render();
+  raf = requestAnimationFrame(loop);
+}
+
+// ─── 16. RENDERIZAÇÃO ────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Fundo gradiente (céu)
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0a0a1e');
+  grad.addColorStop(1, '#1a1a3e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Estrelas de fundo (estáticas, basicamente pontinhos)
+  drawStars();
+
+  // Aplica câmera: tudo que segue é deslocado horizontalmente
+  ctx.save();
+  ctx.translate(-state.cam.x, 0);
+
+  drawPlatforms();
+  drawFlag();
+  drawCoins();
+  drawEnemies();
+  drawPlayer();
+  drawParticles();
+
+  ctx.restore(); // remove a translação da câmera
+}
+
+// Estrelas decorativas no fundo (sem câmera)
+function drawStars() {
+  // Geradas deterministicamente para não piscar
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  for (let i = 0; i < 60; i++) {
+    const x = ((i * 137 + 41)  % W);
+    const y = ((i * 97  + 23)  % (H * 0.65));
+    const r = i % 5 === 0 ? 1.5 : 0.8;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawPlatforms() {
+  for (const pl of state.platforms) {
+    if (!isVisible(pl.x, pl.w)) continue;
+
+    if (pl.type === 'ground') {
+      // Chão: faixa verde no topo, marrom abaixo
+      ctx.fillStyle = COLORS.groundTop;
+      ctx.fillRect(pl.x, pl.y, pl.w, 8);
+      ctx.fillStyle = COLORS.ground;
+      ctx.fillRect(pl.x, pl.y + 8, pl.w, pl.h - 8);
+    } else if (pl.type === 'brick') {
+      // Plataforma de tijolos com grade
+      ctx.fillStyle = COLORS.brick;
+      ctx.fillRect(pl.x, pl.y, pl.w, pl.h);
+      ctx.fillStyle = COLORS.brickDark;
+      for (let bx = pl.x; bx < pl.x + pl.w; bx += 18) {
+        ctx.fillRect(bx, pl.y, 1, pl.h);
+      }
+      ctx.fillRect(pl.x, pl.y + pl.h / 2, pl.w, 1);
+    } else {
+      // Plataforma normal (flutuante)
+      ctx.fillStyle = '#27ae60';
+      ctx.fillRect(pl.x, pl.y, pl.w, pl.h);
+      ctx.fillStyle = '#2ecc71';
+      ctx.fillRect(pl.x, pl.y, pl.w, 4);
+    }
+  }
+}
+
+function drawPlayer() {
+  const p = state.player;
+
+  // Pisca quando invencível
+  if (p.invincible > 0 && Math.floor(p.invincible / 5) % 2 === 0) return;
+
+  ctx.save();
+  // Espelha o sprite conforme direção
+  if (p.dir === -1) {
+    ctx.translate(p.x + p.w, p.y);
+    ctx.scale(-1, 1);
+    ctx.translate(-p.x, -p.y);  // corrija: deixa coordenadas locais certas
+    // Reposiciona para aplicar flip corretamente
+    ctx.restore();
+    ctx.save();
+    ctx.translate(p.x + p.w/2, p.y + p.h/2);
+    ctx.scale(-1, 1);
+    ctx.translate(-(p.x + p.w/2), -(p.y + p.h/2));
+  }
+
+  // Corpo do player (retângulo vermelho)
+  ctx.fillStyle = COLORS.player;
+  ctx.fillRect(p.x + 2, p.y + 10, p.w - 4, p.h - 10);
+
+  // Cabeça
+  ctx.fillStyle = '#f5cba7';
+  ctx.fillRect(p.x + 4, p.y + 4, p.w - 8, 16);
+
+  // Chapéu
+  ctx.fillStyle = COLORS.playerHat;
+  ctx.fillRect(p.x + 2, p.y, p.w - 4, 8);
+  ctx.fillRect(p.x,     p.y + 4, p.w, 4);
+
+  // Olho
+  ctx.fillStyle = '#2c3e50';
+  ctx.fillRect(p.x + p.w - 10, p.y + 7, 4, 4);
+
+  // Pernas animadas
+  const legOffset = p.onGround ? [0,4,8][p.animFrame] : 0;
+  ctx.fillStyle = '#2c3e50';
+  ctx.fillRect(p.x + 4,      p.y + p.h - 10 + (legOffset > 0 ? -legOffset : 0), 8, 10);
+  ctx.fillRect(p.x + p.w-12, p.y + p.h - 10 + (legOffset > 0 ?  legOffset : 0), 8, 10);
+
+  ctx.restore();
+}
+
+function drawEnemies() {
+  for (const e of state.enemies) {
+    if (!isVisible(e.x, 28)) continue;
+
+    // Corpo do inimigo (roxo)
+    ctx.fillStyle = COLORS.enemy;
+    ctx.beginPath();
+    ctx.ellipse(e.x + 14, e.y + 18, 14, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Olhos
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(e.x + 5,  e.y + 10, 6, 6);
+    ctx.fillRect(e.x + 17, e.y + 10, 6, 6);
+    ctx.fillStyle = '#111';
+    const eyeDir = e.dir > 0 ? 2 : 0;
+    ctx.fillRect(e.x + 5  + eyeDir, e.y + 12, 3, 3);
+    ctx.fillRect(e.x + 17 + eyeDir, e.y + 12, 3, 3);
+
+    // Sombra
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(e.x + 14, e.y + 32, 12, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawCoins() {
+  const t = Date.now() / 300; // para animação de rotação simulada
+  for (const c of state.coins) {
+    if (c.collected || !isVisible(c.x, 16)) continue;
+
+    // Efeito de "giro": escala horizontal oscila
+    const scaleX = Math.abs(Math.sin(t + c.x * 0.05));
+    const bob    = Math.sin(t * 1.5 + c.x * 0.03) * 3; // flutua
+
+    ctx.save();
+    ctx.translate(c.x, c.y + bob);
+    ctx.scale(scaleX, 1);
+
+    // Círculo dourado
+    ctx.fillStyle = COLORS.coin;
+    ctx.beginPath();
+    ctx.arc(0, 0, 8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Brilho interno
+    ctx.fillStyle = '#fff8';
+    ctx.beginPath();
+    ctx.arc(-2, -2, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+}
+
+function drawFlag() {
+  const fx = state.flagX;
+  if (!isVisible(fx, 20)) return;
+
+  // Mastro
+  ctx.fillStyle = COLORS.flagPole;
+  ctx.fillRect(fx, H - 200, 4, 160);
+
+  // Bandeira verde tremulando (seno do tempo)
+  const wave = Math.sin(Date.now() / 200) * 5;
+  ctx.fillStyle = COLORS.flag;
+  ctx.beginPath();
+  ctx.moveTo(fx + 4, H - 195);
+  ctx.lineTo(fx + 34 + wave, H - 180);
+  ctx.lineTo(fx + 4, H - 165);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawParticles() {
+  for (const pt of state.particles) {
+    const alpha = pt.life / pt.maxLife;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = pt.color;
+    ctx.fillRect(pt.x - pt.size/2, pt.y - pt.size/2, pt.size, pt.size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─── 17. UTILIDADES ──────────────────────────────────────────────
+
+// Verifica se um objeto está dentro da área visível da câmera
+function isVisible(x, w) {
+  return x + w > state.cam.x && x < state.cam.x + W;
+}
+
+// Verifica sobreposição de dois retângulos (dada largura/altura fixa do b)
+function rectsOverlap(a, b, bw, bh) {
+  return a.x < b.x + bw && a.x + a.w > b.x &&
+         a.y < b.y + bh && a.y + a.h > b.y;
+}
+
+// ─── 18. HUD ─────────────────────────────────────────────────────
+function updateHUD() {
+  document.getElementById('scoreDisplay').textContent = state.score;
+  document.getElementById('livesDisplay').textContent = '❤️'.repeat(Math.max(0, state.lives));
+  document.getElementById('levelDisplay').textContent = state.level || 1;
+}
+
+// ─── 19. OVERLAY ─────────────────────────────────────────────────
+function showOverlay(title, msg, btnLabel, btnAction) {
+  document.getElementById('overlayTitle').textContent = title;
+  document.getElementById('overlayMsg').textContent   = msg;
+  const btn = document.getElementById('overlayBtn');
+  btn.textContent = btnLabel;
+  btn.onclick = btnAction;
+  document.getElementById('overlay').classList.remove('hidden');
+}
+
+function hideOverlay() {
+  document.getElementById('overlay').classList.add('hidden');
+}
+
+// ─── 20. ARRANQUE ────────────────────────────────────────────────
+/*
+  O jogo começa no menu. Assim que o usuário clica "JOGAR",
+  startGame() → restartFull() → resetGame(1) → loop() é chamado.
+*/
+state = { score: 0, lives: 3, level: 1, phase: 'menu' };
+updateHUD();
+// Renderiza um frame de preview antes de jogar
+(function previewRender() {
+  const grad = ctx.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0, '#0a0a1e');
+  grad.addColorStop(1, '#1a1a3e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#ffe44d';
+  ctx.font = 'bold 28px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText('Pressione JOGAR para começar!', W/2, H/2);
+})();
+</script>
+</body>
+</html>
